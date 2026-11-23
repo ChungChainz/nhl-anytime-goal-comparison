@@ -95,7 +95,8 @@ PLAYER_TEAM_OVERRIDES = {
     "philip tomasino": "Ottawa Senators",
     "sam blais": "Ottawa Senators",
     "zac jones": "Vancouver Canucks",
-    "ben mccartney": "Vancouver Canucks"
+    "ben mccartney": "Vancouver Canucks",
+    "brett berard": "Montreal Canadiens",
 }
 
 def american_to_implied_probability(odds: int) -> float:
