@@ -97,6 +97,10 @@ PLAYER_TEAM_OVERRIDES = {
     "zac jones": "Vancouver Canucks",
     "ben mccartney": "Vancouver Canucks",
     "brett berard": "Montreal Canadiens",
+    "cameron lund": "San Jose Sharks",
+    "anton silayev": "New Jersey Devils",
+    "jani nyman": "Seattle Kraken",
+    "jagger firkus": "Seattle Kraken",
 }
 
 def american_to_implied_probability(odds: int) -> float:
