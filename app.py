@@ -101,6 +101,7 @@ PLAYER_TEAM_OVERRIDES = {
     "anton silayev": "New Jersey Devils",
     "jani nyman": "Seattle Kraken",
     "jagger firkus": "Seattle Kraken",
+    "dominic james": "Tampa Bay Lightning",
 }
 
 def american_to_implied_probability(odds: int) -> float:
