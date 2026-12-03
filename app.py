@@ -65,6 +65,7 @@ PLAYER_NAME_ALIASES = {
     "elias nils pettersson": "elias pettersson",
     "elias pettersson c": "elias pettersson",
     "sammy blais": "sam blais",
+    "cameron york": "cam york",
 }
 PLAYER_TEAM_OVERRIDES = {
     "hoyt stanley": "Ottawa Senators",
@@ -102,6 +103,16 @@ PLAYER_TEAM_OVERRIDES = {
     "jani nyman": "Seattle Kraken",
     "jagger firkus": "Seattle Kraken",
     "dominic james": "Tampa Bay Lightning",
+    "cameron berg": "New York Islanders",
+    "justin holl": "Washington Capitals",
+}
+
+MANUAL_DK_ANYTIME_FALLBACKS = {
+    "cam york": {
+        "player": "Cam York",
+        "team": "Philadelphia Flyers",
+        "odds": 1300,
+    },
 }
 
 def american_to_implied_probability(odds: int) -> float:
@@ -365,6 +376,48 @@ def normalize_odds(odds_payload: dict, player_team_map: dict) -> pd.DataFrame:
                 }
             )
     return pd.DataFrame(rows)
+
+def add_manual_dk_fallbacks(raw_odds: pd.DataFrame) -> pd.DataFrame:
+    if raw_odds is None or raw_odds.empty:
+        return raw_odds
+
+    existing_player_keys = set(raw_odds["Player"].map(normalize_name))
+    existing_dk_keys = set(
+        raw_odds.loc[
+            raw_odds["Book Key"] == "draftkings",
+            "Player",
+        ].map(normalize_name)
+    )
+
+    manual_rows = []
+
+    for player_key, fallback in MANUAL_DK_ANYTIME_FALLBACKS.items():
+        if player_key not in existing_player_keys:
+            continue
+
+        if player_key in existing_dk_keys:
+            continue
+
+        manual_rows.append(
+            {
+                "Player": fallback["player"],
+                "Team": fallback["team"],
+                "Book Key": "draftkings",
+                "American Odds": fallback["odds"],
+                "Implied Probability": american_to_implied_probability(
+                    fallback["odds"]
+                ),
+                "Odds Source": "Manual fallback",
+            }
+        )
+
+    if not manual_rows:
+        return raw_odds
+
+    return pd.concat(
+        [raw_odds, pd.DataFrame(manual_rows)],
+        ignore_index=True,
+    )
 
 
 def outcome_team(outcome: dict, home_team: str, away_team: str):
@@ -1103,6 +1156,7 @@ def load_game_odds(event_id: str):
 
 
     raw_odds = normalize_odds(odds_payload, player_team_map)
+    raw_odds = add_manual_dk_fallbacks(raw_odds)
     if raw_odds.empty:
         return home_team, away_team, raw_odds, pd.DataFrame()
 
