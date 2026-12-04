@@ -105,6 +105,7 @@ PLAYER_TEAM_OVERRIDES = {
     "dominic james": "Tampa Bay Lightning",
     "cameron berg": "New York Islanders",
     "justin holl": "Washington Capitals",
+    "gregor biber": "Utah Mammoth",
 }
 
 MANUAL_DK_ANYTIME_FALLBACKS = {
