@@ -141,6 +141,8 @@ PLAYER_TEAM_OVERRIDES = {
     "rory kerins": "Calgary Flames",
     "riley tufte": "New Jersey Devils",
     "nick abruzzese": "Tampa Bay Lightning",
+    "dylan duke": "Tampa Bay Lightning",
+    "jakub pelletier": "Tampa Bay Lightning",
 }
 
 MANUAL_DK_ANYTIME_FALLBACKS = {
