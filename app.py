@@ -2,7 +2,10 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 import math
 import unicodedata
+import html
+import io
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pandas as pd
 import requests
@@ -10,7 +13,36 @@ import streamlit as st
 
 OPTICODDS_API_BASE_URL = "https://api.opticodds.com/api/v3"
 NHL_API_BASE_URL = "https://api-web.nhle.com/v1"
+NHL_STATS_API_BASE_URL = "https://api.nhle.com/stats/rest/en"
 PACIFIC_TIME = ZoneInfo("America/Los_Angeles")
+# Size of the "Goals Scored" line relative to the player name.
+GOALS_SUBTEXT_FONT_SIZE = "0.65em"
+
+# Hot/cold streak over the last N games, scored on three signals:
+#   1. Recent all-situations G/60 vs full-season G/60 (STREAK_THRESHOLD).
+#   2. Raw goals in the last N games (STREAK_HOT_GOALS / STREAK_COLD_GOALS).
+#   3. Recent xG/60 vs full-season xG/60 from MoneyPuck (STREAK_XG_THRESHOLD).
+# A player needs STREAK_SIGNALS_REQUIRED matching signals to be hot or cold.
+STREAK_RECENT_GAMES = 10
+STREAK_THRESHOLD = 0.25  # 25% above season = hot, 25% below = cold
+STREAK_HOT_GOALS = 5  # 5+ goals in the last N games = hot signal
+STREAK_COLD_GOALS = 1  # 0-1 goals in the last N games = cold signal
+STREAK_XG_THRESHOLD = 0.10  # recent xG/60 10% above/below season xG/60
+STREAK_SIGNALS_REQUIRED = 2
+# Defensemen score far less, so 0-1 goals in 10 games is normal for them.
+# They get a lower hot bar and no cold vote from raw goals, so a cold D needs
+# both their G/60 and their xG/60 to drop.
+STREAK_D_HOT_GOALS = 3  # 3+ goals in the last N games = hot signal for D
+MONEYPUCK_GAME_LOG_URL = (
+    "https://moneypuck.com/moneypuck/playerData/careers/gameByGame/regular/skaters/{player_id}.csv"
+)
+STREAK_MIN_RECENT_TOI_MINUTES = 100  # over the recent games (~10 min/game)
+# Depth players (4th-line forwards, 2nd/3rd-pair defensemen) need a bigger swing,
+# since one goal moves their small-sample G/60 a lot. Depth is decided by ranking
+# each team's players by season TOI per game.
+STREAK_DEPTH_THRESHOLD = 0.50  # 50% above/below season for depth players
+TOP_NINE_FORWARDS = 9  # forwards ranked 10th+ in TOI = 4th line
+TOP_PAIR_DEFENSEMEN = 2  # defensemen ranked 3rd+ in TOI = 2nd/3rd pair
 
 TARGET_BOOKS = {"draftkings", "fanduel", "bet365"}
 BOOK_LABELS = {
@@ -106,13 +138,16 @@ PLAYER_TEAM_OVERRIDES = {
     "cameron berg": "New York Islanders",
     "justin holl": "Washington Capitals",
     "gregor biber": "Utah Mammoth",
+    "rory kerins": "Calgary Flames",
+    "riley tufte": "New Jersey Devils",
+    "nick abruzzese": "Tampa Bay Lightning",
 }
 
 MANUAL_DK_ANYTIME_FALLBACKS = {
     "cam york": {
         "player": "Cam York",
         "team": "Philadelphia Flyers",
-        "odds": 1300,
+        "odds": 1400,
     },
 }
 
@@ -138,6 +173,266 @@ def normalize_name(name: str) -> str:
     normalized = " ".join(normalized.split())
     return PLAYER_NAME_ALIASES.get(normalized, normalized)
 
+def stat_name_key(name: str) -> str:
+    normalized = unicodedata.normalize("NFKD", str(name))
+    normalized = normalized.encode("ascii", "ignore").decode("ascii")
+    normalized = "".join(
+        character for character in normalized.lower()
+        if character.isalnum() or character.isspace()
+    )
+    normalized = " ".join(normalized.split())
+
+    return PLAYER_NAME_ALIASES.get(normalized, normalized)
+
+
+def current_nhl_season_id() -> int:
+    current_date = datetime.now(PACIFIC_TIME).date()
+    start_year = (
+        current_date.year
+        if current_date.month >= 9
+        else current_date.year - 1
+    )
+    return int(f"{start_year}{start_year + 1}")
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def get_current_all_situations_g60(season_id: int) -> dict:
+    """Return {player key: {"g60": goals per 60, "toi_per_game": seconds}}.
+
+    The NHL stats API caps every request at 100 rows regardless of `limit`,
+    so page through the full skater list.
+    """
+    players = []
+    start = 0
+    page_size = 100
+
+    session = requests.Session()
+
+    while True:
+        params = {
+            "isAggregate": "true",
+            "isGame": "false",
+            "start": start,
+            "limit": page_size,
+            "sort": '[{"property":"playerId","direction":"ASC"}]',
+            "cayenneExp": f"seasonId={season_id} and gameTypeId=2",
+        }
+
+        # The stats API occasionally drops connections mid-pagination
+        # (SSL EOF / resets), so retry each page with a short backoff.
+        for attempt in range(4):
+            try:
+                response = session.get(
+                    f"{NHL_STATS_API_BASE_URL}/skater/summary",
+                    params=params,
+                    timeout=30,
+                )
+                response.raise_for_status()
+                payload = response.json()
+                break
+            except (requests.exceptions.RequestException, ValueError):
+                if attempt == 3:
+                    raise
+                time.sleep(1.5 * (attempt + 1))
+
+        page = payload.get("data", [])
+        players.extend(page)
+        start += page_size
+
+        if not page or start >= payload.get("total", 0):
+            break
+
+    g60_lookup = {}
+
+    for player in players:
+        goals = player.get("goals", 0) or 0
+        games_played = player.get("gamesPlayed", 0) or 0
+        toi_per_game_seconds = player.get("timeOnIcePerGame", 0) or 0
+        total_toi_seconds = games_played * toi_per_game_seconds
+
+        if total_toi_seconds <= 0:
+            continue
+
+        stats = {
+            "g60": round(goals * 3600 / total_toi_seconds, 3),
+            "toi_per_game": toi_per_game_seconds,
+            "goals": goals,
+            "player_id": player.get("playerId"),
+            "position": "D" if player.get("positionCode") == "D" else "F",
+        }
+        player_key = stat_name_key(player.get("skaterFullName", ""))
+        position_suffix = "d" if player.get("positionCode") == "D" else "f"
+
+        g60_lookup[player_key] = stats
+        # Position-qualified key, e.g. "elias pettersson f" / "elias pettersson d".
+        g60_lookup[f"{player_key} {position_suffix}"] = stats
+
+    return g60_lookup
+
+
+def toi_to_seconds(toi: str) -> int:
+    try:
+        minutes, seconds = str(toi).split(":")
+        return int(minutes) * 60 + int(seconds)
+    except ValueError:
+        return 0
+
+
+def fetch_recent_goal_rate(player_id: int, season_id: int):
+    """Return (goals, toi_seconds) over the player's last N regular-season games."""
+    url = f"{NHL_API_BASE_URL}/player/{player_id}/game-log/{season_id}/2"
+
+    for attempt in range(3):
+        try:
+            response = requests.get(url, timeout=20)
+            if response.status_code == 429 and attempt < 2:
+                time.sleep(2 ** (attempt + 1))
+                continue
+            response.raise_for_status()
+            games = response.json().get("gameLog", [])
+            break
+        except (requests.exceptions.RequestException, ValueError):
+            if attempt == 2:
+                return None
+            time.sleep(1.5 * (attempt + 1))
+    else:
+        return None
+
+    recent = sorted(games, key=lambda game: game.get("gameDate", ""), reverse=True)
+    recent = recent[:STREAK_RECENT_GAMES]
+    goals = sum(game.get("goals", 0) or 0 for game in recent)
+    toi_seconds = sum(toi_to_seconds(game.get("toi", "0:00")) for game in recent)
+    return goals, toi_seconds
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def get_recent_goal_rates(player_ids: tuple, season_id: int) -> dict:
+    """Fetch recent-game goals/TOI for many players in parallel."""
+    with ThreadPoolExecutor(max_workers=12) as executor:
+        results = executor.map(
+            lambda player_id: fetch_recent_goal_rate(player_id, season_id),
+            player_ids,
+        )
+        return {
+            player_id: result
+            for player_id, result in zip(player_ids, results)
+            if result is not None
+        }
+
+
+def fetch_recent_xg_rate(player_id: int, season_id: int):
+    """Return (recent_xg, recent_toi, season_xg, season_toi) from MoneyPuck.
+
+    Uses all-situations rows for the current season; TOI is in seconds.
+    """
+    url = MONEYPUCK_GAME_LOG_URL.format(player_id=player_id)
+    moneypuck_season = season_id // 10000  # 20262027 -> 2026
+
+    for attempt in range(3):
+        try:
+            response = requests.get(url, timeout=30, headers={"User-Agent": "Mozilla/5.0"})
+            if response.status_code == 404:
+                return None
+            if response.status_code == 429 and attempt < 2:
+                time.sleep(2 ** (attempt + 1))
+                continue
+            response.raise_for_status()
+            games = pd.read_csv(
+                io.StringIO(response.text),
+                usecols=["season", "gameDate", "situation", "icetime", "I_F_xGoals"],
+            )
+            break
+        except (requests.exceptions.RequestException, ValueError):
+            if attempt == 2:
+                return None
+            time.sleep(1.5 * (attempt + 1))
+    else:
+        return None
+
+    games = games[(games["season"] == moneypuck_season) & (games["situation"] == "all")]
+    if games.empty:
+        return None
+    games = games.sort_values("gameDate", ascending=False)
+    recent = games.head(STREAK_RECENT_GAMES)
+    return (
+        float(recent["I_F_xGoals"].sum()),
+        float(recent["icetime"].sum()),
+        float(games["I_F_xGoals"].sum()),
+        float(games["icetime"].sum()),
+    )
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def get_recent_xg_rates(player_ids: tuple, season_id: int) -> dict:
+    """Fetch recent and season xG/TOI for many players in parallel."""
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        results = executor.map(
+            lambda player_id: fetch_recent_xg_rate(player_id, season_id),
+            player_ids,
+        )
+        return {
+            player_id: result
+            for player_id, result in zip(player_ids, results)
+            if result is not None
+        }
+
+
+def classify_streak(
+    recent_result,
+    season_g60,
+    threshold=STREAK_THRESHOLD,
+    xg_result=None,
+    is_defenseman=False,
+) -> str:
+    """Return "hot", "cold", or "" from recent G/60, recent goals, and xG trend.
+
+    Each of the three signals votes hot or cold; STREAK_SIGNALS_REQUIRED votes
+    in the same direction are needed. Missing xG data simply casts no vote.
+    """
+    if recent_result is None or pd.isna(season_g60):
+        return ""
+
+    recent_goals, recent_toi_seconds = recent_result
+    if recent_toi_seconds < STREAK_MIN_RECENT_TOI_MINUTES * 60:
+        return ""
+
+    hot_votes = 0
+    cold_votes = 0
+
+    # Signal 1: recent G/60 vs season G/60.
+    recent_g60 = recent_goals * 3600 / recent_toi_seconds
+    if recent_g60 >= season_g60 * (1 + threshold) and recent_g60 > season_g60:
+        hot_votes += 1
+    elif recent_g60 <= season_g60 * (1 - threshold) and recent_g60 < season_g60:
+        cold_votes += 1
+
+    # Signal 2: raw goals over the recent games.
+    if is_defenseman:
+        # Lower hot bar; a goal drought alone isn't a cold sign for a D.
+        if recent_goals >= STREAK_D_HOT_GOALS:
+            hot_votes += 1
+    elif recent_goals >= STREAK_HOT_GOALS:
+        hot_votes += 1
+    elif recent_goals <= STREAK_COLD_GOALS:
+        cold_votes += 1
+
+    # Signal 3: recent xG/60 vs season xG/60.
+    if xg_result is not None:
+        recent_xg, recent_xg_toi, season_xg, season_xg_toi = xg_result
+        if recent_xg_toi > 0 and season_xg_toi > 0 and season_xg > 0:
+            recent_xg60 = recent_xg * 3600 / recent_xg_toi
+            season_xg60 = season_xg * 3600 / season_xg_toi
+            if recent_xg60 >= season_xg60 * (1 + STREAK_XG_THRESHOLD):
+                hot_votes += 1
+            elif recent_xg60 <= season_xg60 * (1 - STREAK_XG_THRESHOLD):
+                cold_votes += 1
+
+    if hot_votes >= STREAK_SIGNALS_REQUIRED and hot_votes > cold_votes:
+        return "hot"
+    if cold_votes >= STREAK_SIGNALS_REQUIRED and cold_votes > hot_votes:
+        return "cold"
+    return ""
+
 
 def event_start_time(event: dict) -> datetime:
     game_time = datetime.fromisoformat(event["commence_time"].replace("Z", "+00:00"))
@@ -160,6 +455,20 @@ def sign_color(value):
     if value < 0:
         return "color: #ff4b4b; font-weight: 700;"
     return ""
+
+def implied_g60_color(row):
+    """Color Implied G/60 green when above Current G/60, red when below."""
+    current = round(row["Current G/60"], 2)
+    implied = round(row["Implied G/60"], 2)
+    styles = ["" for _ in row]
+    if pd.isna(current) or pd.isna(implied):
+        return styles
+    implied_index = list(row.index).index("Implied G/60")
+    if implied > current:
+        styles[implied_index] = "color: #16c784; font-weight: 700;"
+    elif implied < current:
+        styles[implied_index] = "color: #ff4b4b; font-weight: 700;"
+    return styles
 
 def replacement_highlight(value):
     if pd.notna(value) and value != "—":
@@ -942,6 +1251,23 @@ def build_player_comparison(raw_odds: pd.DataFrame) -> pd.DataFrame:
             return pivot[(metric, book)]
         return pd.Series(index=pivot.index, dtype="float64")
 
+    player_g60 = raw_odds.groupby("Player")["Current G/60"].first()
+    player_toi = raw_odds.groupby("Player")["TOI/GP"].first()
+    player_ids = (
+        raw_odds.groupby("Player")["Player ID"].first()
+        if "Player ID" in raw_odds.columns
+        else pd.Series(dtype="object")
+    )
+    player_positions = (
+        raw_odds.groupby("Player")["Position"].first()
+        if "Position" in raw_odds.columns
+        else pd.Series(dtype="object")
+    )
+    player_goals = (
+        raw_odds.groupby("Player")["Season Goals"].first()
+        if "Season Goals" in raw_odds.columns
+        else pd.Series(dtype="float64")
+    )
     comparison = pd.DataFrame(
         {
             "Player": pivot.index,
@@ -951,19 +1277,25 @@ def build_player_comparison(raw_odds: pd.DataFrame) -> pd.DataFrame:
             "DK Implied %": get_column("Implied Probability", "draftkings"),
             "FD Implied %": get_column("Implied Probability", "fanduel"),
             "Bet365 Implied %": get_column("Implied Probability", "bet365"),
+            "Current G/60": pivot.index.to_series().map(player_g60),
+            "TOI/GP": pivot.index.to_series().map(player_toi),
+            "Season Goals": pivot.index.to_series().map(player_goals),
+            "Player ID": pivot.index.to_series().map(player_ids),
+            "Position": pivot.index.to_series().map(player_positions),
             "DK xG": get_column("Player Implied Goals", "draftkings"),
             "FD xG": get_column("Player Implied Goals", "fanduel"),
             "Bet365 xG": get_column("Player Implied Goals", "bet365"),
         }
     ).reset_index(drop=True)
+    # Convert DraftKings' per-game goal expectation into a per-60 rate
+    # using the player's season TOI per game.
+    market_xg = comparison["DK xG"]
+    toi_hours = comparison["TOI/GP"] / 3600
+    comparison["Implied G/60"] = market_xg / toi_hours.where(toi_hours > 0)
+
     comparison["FD Difference"] = comparison["FD Implied %"] - comparison["DK Implied %"]
-    comparison["FD xG Diff"] = comparison["FD xG"] - comparison["DK xG"]
     comparison["Bet365 Difference"] = (
             comparison["Bet365 Implied %"] - comparison["DK Implied %"]
-    )
-
-    comparison["Bet365 xG Diff"] = (
-            comparison["Bet365 xG"] - comparison["DK xG"]
     )
 
     comparison["Best Price"] = comparison[
@@ -997,12 +1329,16 @@ def build_player_comparison(raw_odds: pd.DataFrame) -> pd.DataFrame:
             "DK Implied %",
             "FD Implied %",
             "Bet365 Implied %",
+            "Current G/60",
+            "Implied G/60",
             "DK xG",
             "FD xG",
             "Bet365 xG",
-            "FD xG Diff",
-            "Bet365 xG Diff",
             "Best Price",
+            "Season Goals",
+            "Player ID",
+            "Position",
+            "TOI/GP",
         ]
     ]
 
@@ -1035,15 +1371,69 @@ def display_player_section(team_name: str, side: str, team_odds: pd.DataFrame):
         st.info("No matched anytime-goal prices were returned for this team.")
         return
     comparison = build_player_comparison(team_odds)
+
+    # Hot/cold streak from each player's last N games vs season G/60.
+    player_ids = comparison.pop("Player ID")
+    valid_ids = tuple(sorted({int(pid) for pid in player_ids if pd.notna(pid)}))
+    recent_rates = {}
+    if valid_ids:
+        with st.spinner(f"Loading last {STREAK_RECENT_GAMES} games for {team_name}..."):
+            recent_rates = get_recent_goal_rates(valid_ids, current_nhl_season_id())
+            try:
+                recent_xg = get_recent_xg_rates(valid_ids, current_nhl_season_id())
+            except Exception:
+                # MoneyPuck outage: streaks fall back to the G/60 and goals signals.
+                recent_xg = {}
+    else:
+        recent_xg = {}
+    # Rank this team's forwards and defensemen by season TOI per game.
+    positions = comparison.pop("Position")
+    toi_per_game = comparison.pop("TOI/GP")
+    toi_rank = toi_per_game.groupby(positions).rank(ascending=False, method="first")
+    is_depth = (
+        ((positions == "F") & (toi_rank > TOP_NINE_FORWARDS))
+        | ((positions == "D") & (toi_rank > TOP_PAIR_DEFENSEMEN))
+    )
+
+    streak_emojis = [
+        {"hot": "🔥", "cold": "❄️"}.get(
+            classify_streak(
+                recent_rates.get(int(pid)) if pd.notna(pid) else None,
+                season_g60,
+                STREAK_DEPTH_THRESHOLD if depth else STREAK_THRESHOLD,
+                recent_xg.get(int(pid)) if pd.notna(pid) else None,
+                position == "D",
+            ),
+            "",
+        )
+        for pid, season_g60, depth, position in zip(
+            player_ids, comparison["Current G/60"], is_depth, positions
+        )
+    ]
+
+    # Show the streak emoji above the row number in the index column.
+    comparison.index = [
+        f"{emoji}<br>{index}" if emoji else str(index)
+        for index, emoji in zip(comparison.index, streak_emojis)
+    ]
+
+    # Show season goals as a small line under each name.
+    season_goals = comparison.pop("Season Goals")
+    comparison["Player"] = [
+        f"{html.escape(str(player))}<br>"
+        f'<span style="font-size: {GOALS_SUBTEXT_FONT_SIZE}; color: #9CA3AF;">'
+        f"Goals Scored: {int(goals) if pd.notna(goals) else '—'}</span>"
+        for player, goals, emoji in zip(comparison["Player"], season_goals, streak_emojis)
+    ]
+
     styled_comparison = (
         comparison.style
         .apply_index(sportsbook_header_color, axis=1)
         .map(sign_color, subset=[
             "FD Difference",
             "Bet365 Difference",
-            "FD xG Diff",
-            "Bet365 xG Diff",
         ])
+        .apply(implied_g60_color, axis=1, subset=["Current G/60", "Implied G/60"])
 
         .format(
             {
@@ -1055,8 +1445,8 @@ def display_player_section(team_name: str, side: str, team_odds: pd.DataFrame):
                 "DK xG": "{:.3f}",
                 "FD xG": "{:.3f}",
                 "Bet365 xG": "{:.3f}",
-                "FD xG Diff": "{:+.3f}",
-                "Bet 365 xG Diff": "{:+.3f}",
+                "Current G/60": "{:.2f}",
+                "Implied G/60": "{:.2f}",
             }
         )
     )
@@ -1161,6 +1551,32 @@ def load_game_odds(event_id: str):
     if raw_odds.empty:
         return home_team, away_team, raw_odds, pd.DataFrame()
 
+    try:
+        current_g60_lookup = get_current_all_situations_g60(
+            current_nhl_season_id()
+        )
+    except requests.exceptions.RequestException as error:
+        # Don't let a stats outage block the odds; G/60 columns show NaN.
+        st.warning(f"Could not load current-season G/60 from the NHL stats API: {error}")
+        current_g60_lookup = {}
+
+    player_stats = raw_odds["Player"].map(stat_name_key).map(current_g60_lookup)
+    raw_odds["Current G/60"] = player_stats.map(
+        lambda stats: stats["g60"] if isinstance(stats, dict) else float("nan")
+    )
+    raw_odds["TOI/GP"] = player_stats.map(
+        lambda stats: stats["toi_per_game"] if isinstance(stats, dict) else float("nan")
+    )
+    raw_odds["Season Goals"] = player_stats.map(
+        lambda stats: stats["goals"] if isinstance(stats, dict) else float("nan")
+    )
+    raw_odds["Player ID"] = player_stats.map(
+        lambda stats: stats["player_id"] if isinstance(stats, dict) else None
+    )
+    raw_odds["Position"] = player_stats.map(
+        lambda stats: stats["position"] if isinstance(stats, dict) else None
+    )
+
     team_totals = extract_team_totals(odds_payload, home_team, away_team)
     team_goal_rates = build_team_total_implied_goals(team_totals)
 
@@ -1243,8 +1659,24 @@ def display_game(
         st.dataframe(styled_summary, use_container_width=True, hide_index=True)
         if team_goal_rates.empty:
             st.info("The books did not return full-game team totals for this matchup. Player xG is shown from anytime scorer prices only.")
-        else:
-            st.caption("Team xG is no-vig implied from the half-goal team total. Scorer xG comes from the anytime scorer board. Player xG is calibrated to Team xG when a team total is available.")
+        st.caption(
+            f"- Streaks use a player's last {STREAK_RECENT_GAMES} regular-season games, all "
+            f"situations, and need at least {STREAK_SIGNALS_REQUIRED} of 3 signals to agree:\n"
+            f"- 🔥 Hot: recent G/60 at least {STREAK_THRESHOLD:.0%} above season G/60; "
+            f"{STREAK_HOT_GOALS}+ goals in the last {STREAK_RECENT_GAMES}; recent xG/60 at least "
+            f"{STREAK_XG_THRESHOLD:.0%} above season xG/60.\n"
+            f"- ❄️ Cold: recent G/60 at least {STREAK_THRESHOLD:.0%} below season G/60; "
+            f"0-{STREAK_COLD_GOALS} goals in the last {STREAK_RECENT_GAMES}; recent xG/60 at least "
+            f"{STREAK_XG_THRESHOLD:.0%} below season xG/60.\n"
+            "- Defensemen ratings:\n"
+            f"    - 🔥 Hot: same G/60 and xG/60 checks, but only {STREAK_D_HOT_GOALS}+ goals "
+            f"in the last {STREAK_RECENT_GAMES} needed for the goals signal.\n"
+            "    - ❄️ Cold: a goal drought doesn't count, so both their recent G/60 and "
+            "recent xG/60 must be below season pace.\n"
+            f"- Ice time minimum: players need at least {STREAK_MIN_RECENT_TOI_MINUTES} minutes "
+            f"across those {STREAK_RECENT_GAMES} games (about "
+            f"{STREAK_MIN_RECENT_TOI_MINUTES / STREAK_RECENT_GAMES:.0f} minutes a game)."
+        )
     else:
         st.caption(f"Showing results matching: {search_text}")
 
