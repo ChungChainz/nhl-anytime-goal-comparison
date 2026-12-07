@@ -143,6 +143,7 @@ PLAYER_TEAM_OVERRIDES = {
     "nick abruzzese": "Tampa Bay Lightning",
     "dylan duke": "Tampa Bay Lightning",
     "jakub pelletier": "Tampa Bay Lightning",
+    "mike reilly": "Colorado Avalanche",
 }
 
 MANUAL_DK_ANYTIME_FALLBACKS = {
