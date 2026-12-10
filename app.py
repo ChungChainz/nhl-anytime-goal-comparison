@@ -98,7 +98,7 @@ PLAYER_NAME_ALIASES = {
     "elias pettersson c": "elias pettersson",
     "sammy blais": "sam blais",
     "cameron york": "cam york",
-    "oscar fisker molgaard": "oscar moelgaard",
+    "Oscar Fisker Mølgaard": "oscar moelgaard",
 }
 PLAYER_TEAM_OVERRIDES = {
     "hoyt stanley": "Ottawa Senators",
@@ -146,7 +146,7 @@ PLAYER_TEAM_OVERRIDES = {
     "jakub pelletier": "Tampa Bay Lightning",
     "carter yakemchuk": "Ottawa Senators",
     "tyler pitlick": "Minnesota Wild",
-    "oscar molgaard": "Seattle Kraken",
+    "oscar moelgaard": "Seattle Kraken",
 
 }
 
