@@ -222,7 +222,11 @@ def get_current_all_situations_g60(season_id: int) -> dict:
             "start": start,
             "limit": page_size,
             "sort": '[{"property":"playerId","direction":"ASC"}]',
-            "cayenneExp": f"seasonId={season_id} and gameTypeId=2",
+            # The stats API rejects `seasonId=X` (400 "SEASON") and requires
+            # this exact clause order (400 "CANONICAL_ORDER" otherwise).
+            "cayenneExp": (
+                f"gameTypeId=2 and seasonId<={season_id} and seasonId>={season_id}"
+            ),
         }
 
         # The stats API occasionally drops connections mid-pagination
