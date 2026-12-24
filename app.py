@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 import math
 import unicodedata
@@ -1499,6 +1499,10 @@ automatic_refresh()
 
 ALL_GAMES = "__all_games__"
 PRICE_GAP_LIMIT = 20
+# Temporary post-Christmas tab: hidden automatically from 12/25 (PT), when the
+# Overnight tab starts covering the 12/26 slate.
+HOLIDAY_SLATE_DATE = date(2026, 12, 26)
+HOLIDAY_TAB_REMOVAL_DATE = date(2026, 12, 25)
 FD_PRICE_GAP_COLUMNS = [
     "Player", "Team", "Game",
     "DK Odds", "FD Odds",
@@ -1748,9 +1752,15 @@ def render_slate(events: list, selector_label: str, key_prefix: str, slate_name:
     if player_search and games_displayed == 0:
         st.info(f'No matched anytime-goal prices found for "{player_search}" on {slate_name}.')
 
-def render_overnight_slate(events: list, selector_label: str):
+def render_overnight_slate(
+    events: list,
+    selector_label: str,
+    key_prefix: str = "overnight",
+    slate_name: str = "tomorrow’s slate",
+    button_label: str = "Load Overnight Odds",
+):
     if not events:
-        st.info("There are no upcoming NHL games on tomorrow’s slate.")
+        st.info(f"There are no upcoming NHL games on {slate_name}.")
         return
 
     event_lookup = {event["id"]: event for event in events}
@@ -1760,17 +1770,17 @@ def render_overnight_slate(events: list, selector_label: str):
         selector_label,
         options=event_ids,
         index=0,
-        key="overnight_event_selector",
+        key=f"{key_prefix}_event_selector",
         format_func=lambda event_id: format_event_label(event_lookup[event_id]),
     )
 
-    if st.button("Load Overnight Odds", type="primary", key="load_overnight_odds"):
+    if st.button(button_label, type="primary", key=f"load_{key_prefix}_odds"):
         try:
-            st.session_state["overnight_loaded_game_data"] = load_game_odds(
+            st.session_state[f"{key_prefix}_loaded_game_data"] = load_game_odds(
                 selected_event_id
             )
-            st.session_state["overnight_loaded_event_id"] = selected_event_id
-            st.session_state["overnight_loaded_at"] = datetime.now(PACIFIC_TIME)
+            st.session_state[f"{key_prefix}_loaded_event_id"] = selected_event_id
+            st.session_state[f"{key_prefix}_loaded_at"] = datetime.now(PACIFIC_TIME)
         except KeyError as error:
             st.error(
                 f"Could not find an NHL team code for this matchup. Missing key: {error}"
@@ -1778,9 +1788,9 @@ def render_overnight_slate(events: list, selector_label: str):
         except requests.exceptions.RequestException as error:
             st.error(f"Could not load the odds or NHL roster data: {error}")
 
-    loaded_game_data = st.session_state.get("overnight_loaded_game_data")
-    loaded_event_id = st.session_state.get("overnight_loaded_event_id")
-    loaded_at = st.session_state.get("overnight_loaded_at")
+    loaded_game_data = st.session_state.get(f"{key_prefix}_loaded_game_data")
+    loaded_event_id = st.session_state.get(f"{key_prefix}_loaded_event_id")
+    loaded_at = st.session_state.get(f"{key_prefix}_loaded_at")
 
     if loaded_game_data is not None and loaded_event_id is not None:
         display_game(
@@ -2067,11 +2077,13 @@ today_events = [event for event in all_events if event_is_on_date(event, today) 
 tomorrow_events = [event for event in all_events if event_is_on_date(event, tomorrow)]
 
 # on_change="rerun" makes tabs lazy, so only the open tab spends Odds API requests.
-today_tab, price_gaps_tab, book_only_tab, overnight_tab = st.tabs(
-    ["Today", "Price Gaps", "Missing Players", "Overnight"],
-    key="main_tabs",
-    on_change="rerun",
-)
+tab_labels = ["Today", "Price Gaps", "Missing Players", "Overnight"]
+show_holiday_tab = today < HOLIDAY_TAB_REMOVAL_DATE
+if show_holiday_tab:
+    tab_labels.append(f"{HOLIDAY_SLATE_DATE.strftime('%m/%d')} Slate")
+
+main_tabs = st.tabs(tab_labels, key="main_tabs", on_change="rerun")
+today_tab, price_gaps_tab, book_only_tab, overnight_tab = main_tabs[:4]
 
 if today_tab.open:
     with today_tab:
@@ -2096,4 +2108,16 @@ if overnight_tab.open:
         render_overnight_slate(
             tomorrow_events,
             f"Tomorrow's NHL Games ({tomorrow.strftime('%m/%d')})",
+        )
+
+if show_holiday_tab and main_tabs[4].open:
+    with main_tabs[4]:
+        holiday_label = HOLIDAY_SLATE_DATE.strftime("%m/%d")
+        st.markdown(f"### {HOLIDAY_SLATE_DATE.strftime('%a %m/%d')} Slate")
+        render_overnight_slate(
+            [event for event in all_events if event_is_on_date(event, HOLIDAY_SLATE_DATE)],
+            f"{holiday_label} NHL Games",
+            key_prefix="holiday",
+            slate_name=f"the {holiday_label} slate",
+            button_label=f"Load {holiday_label} Odds",
         )
