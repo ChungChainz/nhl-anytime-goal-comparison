@@ -147,7 +147,7 @@ PLAYER_TEAM_OVERRIDES = {
     "carter yakemchuk": "Ottawa Senators",
     "tyler pitlick": "Minnesota Wild",
     "oscar moelgaard": "Seattle Kraken",
-
+    "matthew savoie": "Edmonton Oilers",
 }
 
 MANUAL_DK_ANYTIME_FALLBACKS = {
